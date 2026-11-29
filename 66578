@@ -1,0 +1,420 @@
+package com.dawood.jarvis;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.ContactsContract;
+import android.provider.Settings;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+import android.telecom.TelecomManager;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+public class MainActivity extends Activity implements TextToSpeech.OnInitListener {
+
+    // Gemini model name. If Google renames it, change only this line.
+    static final String MODEL = "gemini-flash-latest";
+
+    static final String SYSTEM =
+        "You are JARVIS, a friendly voice assistant on Dawood Sir's Android phone. "
+      + "Always answer in the language the user speaks (Urdu in Urdu script, or English). "
+      + "Keep 'say' very short: 1-2 sentences. Address him as Dawood Sir. "
+      + "Reply ONLY with JSON: {\"say\":\"...\",\"action\":\"...\",\"target\":\"...\",\"text\":\"...\"}. "
+      + "action is one of: none, call, whatsapp, open_app, search_youtube, scroll_down, scroll_up, back, home, click, answer_call. "
+      + "call: target = contact name or phone number. "
+      + "whatsapp: target = contact name or number, text = the message to send. "
+      + "open_app: target = app name in English as shown on the phone (YouTube, Chrome, Facebook, WhatsApp...). "
+      + "search_youtube: text = the search words. "
+      + "click: target = the visible text on screen to tap. "
+      + "scroll_down means see further down the page, scroll_up means go back up. "
+      + "For normal chat use action none and leave target and text empty.";
+
+    SharedPreferences prefs;
+    TextView log;
+    ScrollView scroll;
+    EditText keyBox, ccBox;
+    Button micBtn, langBtn;
+    SpeechRecognizer recognizer;
+    TextToSpeech tts;
+    boolean ttsReady = false, conversation = false, speaking = false, resumed = false;
+    final String[] langCodes = {"ur-PK", "hi-IN", "en-US"};
+    final String[] langNames = {"اردو", "हिन्दी", "English"};
+    int langIdx = 0;
+    final Handler ui = new Handler(Looper.getMainLooper());
+    final JSONArray history = new JSONArray();
+
+    int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    Button btn(String t, View.OnClickListener l) {
+        Button x = new Button(this);
+        x.setText(t);
+        x.setOnClickListener(l);
+        return x;
+    }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        prefs = getSharedPreferences("jarvis", MODE_PRIVATE);
+        langIdx = prefs.getInt("lang", 0);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        TextView title = new TextView(this);
+        title.setText("JARVIS");
+        title.setTextSize(28);
+        title.setGravity(Gravity.CENTER);
+        root.addView(title);
+
+        keyBox = new EditText(this);
+        keyBox.setHint("Gemini API Key");
+        keyBox.setSingleLine(true);
+        keyBox.setText(prefs.getString("key", ""));
+        root.addView(keyBox);
+
+        ccBox = new EditText(this);
+        ccBox.setHint("Country code (Pakistan 92, India 91)");
+        ccBox.setInputType(InputType.TYPE_CLASS_NUMBER);
+        ccBox.setText(prefs.getString("cc", "92"));
+        root.addView(ccBox);
+
+        root.addView(btn("Save / محفوظ کریں", v -> {
+            prefs.edit().putString("key", keyBox.getText().toString().trim())
+                    .putString("cc", ccBox.getText().toString().trim()).apply();
+            Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show();
+        }));
+
+        langBtn = btn("زبان: " + langNames[langIdx], v -> {
+            langIdx = (langIdx + 1) % langCodes.length;
+            prefs.edit().putInt("lang", langIdx).apply();
+            langBtn.setText("زبان: " + langNames[langIdx]);
+        });
+        root.addView(langBtn);
+
+        root.addView(btn("Accessibility چالو کریں", v ->
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))));
+
+        log = new TextView(this);
+        log.setTextSize(18);
+        scroll = new ScrollView(this);
+        scroll.addView(log);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        micBtn = btn("🎤 بات شروع کریں", v -> toggleConversation());
+        micBtn.setTextSize(22);
+        root.addView(micBtn);
+
+        setContentView(root);
+
+        requestPermissions(new String[]{
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.READ_CONTACTS,
+                Manifest.permission.ANSWER_PHONE_CALLS}, 1);
+
+        tts = new TextToSpeech(this, this);
+    }
+
+    @Override public void onInit(int status) {
+        ttsReady = status == TextToSpeech.SUCCESS;
+        if (!ttsReady) return;
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override public void onStart(String id) { }
+            @Override public void onDone(String id) {
+                ui.post(() -> { speaking = false; if (conversation) startListening(); });
+            }
+            @Override public void onError(String id) { onDone(id); }
+        });
+    }
+
+    @Override protected void onResume() { super.onResume(); resumed = true; }
+
+    @Override protected void onPause() { super.onPause(); resumed = false; }
+
+    @Override protected void onDestroy() {
+        super.onDestroy();
+        if (recognizer != null) recognizer.destroy();
+        if (tts != null) tts.shutdown();
+    }
+
+    void addLog(String s) {
+        log.append(s + "\n\n");
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    void toggleConversation() {
+        if (!conversation) {
+            conversation = true;
+            micBtn.setText("⏹ روکیں");
+            startListening();
+        } else {
+            stopConversation();
+        }
+    }
+
+    void stopConversation() {
+        conversation = false;
+        micBtn.setText("🎤 بات شروع کریں");
+        if (recognizer != null) recognizer.cancel();
+        if (tts != null) tts.stop();
+        speaking = false;
+    }
+
+    void startListening() {
+        if (speaking || !conversation) return;
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            recognizer.setRecognitionListener(new RecognitionListener() {
+                @Override public void onReadyForSpeech(Bundle p) { }
+                @Override public void onBeginningOfSpeech() { }
+                @Override public void onRmsChanged(float v) { }
+                @Override public void onBufferReceived(byte[] bf) { }
+                @Override public void onEndOfSpeech() { }
+                @Override public void onPartialResults(Bundle p) { }
+                @Override public void onEvent(int t, Bundle p) { }
+                @Override public void onError(int err) {
+                    if (!conversation) return;
+                    if (err == SpeechRecognizer.ERROR_NO_MATCH
+                            || err == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            || err == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                        if (resumed) ui.postDelayed(() -> startListening(), 600);
+                    } else {
+                        addLog("مائک کی خرابی (کوڈ " + err + ")");
+                        stopConversation();
+                    }
+                }
+                @Override public void onResults(Bundle r) {
+                    ArrayList<String> list = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (list != null && !list.isEmpty()) handle(list.get(0));
+                    else if (conversation && resumed) startListening();
+                }
+            });
+        }
+        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, langCodes[langIdx]);
+        recognizer.startListening(i);
+    }
+
+    void speak(String text) {
+        if (!ttsReady || text == null || text.isEmpty()) {
+            if (conversation) startListening();
+            return;
+        }
+        boolean urdu = text.matches("(?s).*[\\u0600-\\u06FF].*");
+        Locale loc = urdu ? new Locale("ur", "PK") : Locale.US;
+        int r = tts.setLanguage(loc);
+        if (urdu && (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)) {
+            tts.setLanguage(new Locale("hi", "IN"));
+        }
+        speaking = true;
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u" + System.currentTimeMillis());
+    }
+
+    void handle(final String text) {
+        addLog("آپ: " + text);
+        if (prefs.getString("key", "").isEmpty()) {
+            stopConversation();
+            addLog("پہلے Gemini Key لکھ کر Save دبائیں");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                String raw = callGemini(text).trim();
+                raw = raw.replace("```json", "").replace("```", "").trim();
+                final JSONObject j = new JSONObject(raw);
+                ui.post(() -> {
+                    String say = j.optString("say");
+                    addLog("جارویس: " + say);
+                    speak(say);
+                    act(j.optString("action", "none"), j.optString("target"), j.optString("text"));
+                });
+            } catch (final Exception e) {
+                ui.post(() -> {
+                    addLog("خرابی: " + e.getMessage());
+                    stopConversation();
+                });
+            }
+        }).start();
+    }
+
+    JSONObject content(String role, String text) throws Exception {
+        return new JSONObject().put("role", role).put("parts",
+                new JSONArray().put(new JSONObject().put("text", text)));
+    }
+
+    String callGemini(String userText) throws Exception {
+        history.put(content("user", userText));
+        while (history.length() > 12) { history.remove(0); history.remove(0); }
+
+        URL u = new URL("https://generativelanguage.googleapis.com/v1beta/models/" + MODEL + ":generateContent");
+        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+        c.setRequestMethod("POST");
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("Content-Type", "application/json");
+        c.setRequestProperty("x-goog-api-key", prefs.getString("key", ""));
+        c.setDoOutput(true);
+
+        JSONObject body = new JSONObject();
+        body.put("systemInstruction", new JSONObject().put("parts",
+                new JSONArray().put(new JSONObject().put("text", SYSTEM))));
+        body.put("contents", history);
+        body.put("generationConfig", new JSONObject().put("responseMimeType", "application/json"));
+
+        OutputStream os = c.getOutputStream();
+        os.write(body.toString().getBytes("UTF-8"));
+        os.close();
+
+        int code = c.getResponseCode();
+        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = br.readLine()) != null) sb.append(line);
+        br.close();
+        if (code < 200 || code >= 300) throw new Exception("Gemini " + code + ": " + sb);
+
+        String out = new JSONObject(sb.toString())
+                .getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts")
+                .getJSONObject(0).getString("text");
+        history.put(content("model", out));
+        return out;
+    }
+
+    // ---------- actions ----------
+
+    void act(String a, String target, String text) {
+        try {
+            switch (a) {
+                case "call": {
+                    String num = resolve(target);
+                    if (num == null) { addLog("نمبر نہیں ملا: " + target); return; }
+                    startActivity(new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(num))));
+                    break;
+                }
+                case "whatsapp": {
+                    String num = resolve(target);
+                    if (num == null) { addLog("نمبر نہیں ملا: " + target); return; }
+                    num = fullNumber(num);
+                    Intent i = new Intent(Intent.ACTION_VIEW,
+                            Uri.parse("https://wa.me/" + num + "?text=" + Uri.encode(text)));
+                    i.setPackage("com.whatsapp");
+                    JarvisAccess.sendUntil = System.currentTimeMillis() + 20000;
+                    startActivity(i);
+                    break;
+                }
+                case "open_app":
+                    if (!openApp(target)) addLog("ایپ نہیں ملی: " + target);
+                    break;
+                case "search_youtube": {
+                    Intent i = new Intent(Intent.ACTION_SEARCH);
+                    i.setPackage("com.google.android.youtube");
+                    i.putExtra("query", text);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try { startActivity(i); }
+                    catch (Exception e) {
+                        startActivity(new Intent(Intent.ACTION_VIEW,
+                                Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(text))));
+                    }
+                    break;
+                }
+                case "answer_call": {
+                    TelecomManager tm = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
+                    tm.acceptRingingCall();
+                    break;
+                }
+                case "scroll_down": case "scroll_up": case "back": case "home": case "click": {
+                    JarvisAccess s = JarvisAccess.instance;
+                    if (s == null) { addLog("پہلے Accessibility چالو کریں"); return; }
+                    if (a.equals("scroll_down")) s.swipe(true);
+                    else if (a.equals("scroll_up")) s.swipe(false);
+                    else if (a.equals("back")) s.back();
+                    else if (a.equals("home")) s.home();
+                    else if (!s.clickText(target)) addLog("اسکرین پر نہیں ملا: " + target);
+                    break;
+                }
+                default:
+                    break;
+            }
+        } catch (Exception e) {
+            addLog("عمل میں خرابی: " + e.getMessage());
+        }
+    }
+
+    String resolve(String t) {
+        if (t == null || t.trim().isEmpty()) return null;
+        if (t.replaceAll("[0-9+\\s-]", "").isEmpty()) return t.replaceAll("[^0-9+]", "");
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null;
+        Cursor c = getContentResolver().query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                new String[]{ContactsContract.CommonDataKinds.Phone.NUMBER},
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                new String[]{"%" + t.trim() + "%"}, null);
+        try {
+            if (c != null && c.moveToFirst()) return c.getString(0).replaceAll("[^0-9+]", "");
+        } finally {
+            if (c != null) c.close();
+        }
+        return null;
+    }
+
+    String fullNumber(String n) {
+        if (n.startsWith("+")) return n.substring(1);
+        if (n.startsWith("00")) return n.substring(2);
+        if (n.startsWith("0")) return prefs.getString("cc", "92") + n.substring(1);
+        return n;
+    }
+
+    boolean openApp(String name) {
+        if (name == null || name.isEmpty()) return false;
+        PackageManager pm = getPackageManager();
+        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> apps = pm.queryIntentActivities(main, 0);
+        String want = name.toLowerCase(Locale.ROOT).trim();
+        for (ResolveInfo ri : apps) {
+            String label = ri.loadLabel(pm).toString().toLowerCase(Locale.ROOT);
+            if (label.equals(want) || label.contains(want) || want.contains(label)) {
+                Intent i = pm.getLaunchIntentForPackage(ri.activityInfo.packageName);
+                if (i != null) { startActivity(i); return true; }
+            }
+        }
+        return false;
+    }
+}
