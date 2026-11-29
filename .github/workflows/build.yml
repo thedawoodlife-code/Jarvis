@@ -17,11 +17,19 @@ jobs:
       - name: Arrange files
         run: |
           mkdir -p app/src/main/java/com/dawood/jarvis app/src/main/res/xml app/src/main/res/values
-          mv app-build.gradle app/build.gradle
-          mv AndroidManifest.xml app/src/main/
-          mv *.java app/src/main/java/com/dawood/jarvis/
-          mv accessibility_config.xml app/src/main/res/xml/
-          mv strings.xml app/src/main/res/values/
+          for f in [0-9]*; do
+            if grep -q "rootProject.name" "$f"; then mv "$f" settings.gradle
+            elif grep -q "apply false" "$f"; then mv "$f" build.gradle
+            elif grep -q "org.gradle.jvmargs" "$f"; then mv "$f" gradle.properties
+            elif grep -q "namespace 'com.dawood.jarvis'" "$f"; then mv "$f" app/build.gradle
+            elif grep -q "<manifest" "$f"; then mv "$f" app/src/main/AndroidManifest.xml
+            elif grep -q "<accessibility-service" "$f"; then mv "$f" app/src/main/res/xml/accessibility_config.xml
+            elif grep -q "<resources>" "$f"; then mv "$f" app/src/main/res/values/strings.xml
+            elif grep -q "class JarvisAccess" "$f"; then mv "$f" app/src/main/java/com/dawood/jarvis/JarvisAccess.java
+            elif grep -q "class MainActivity" "$f"; then mv "$f" app/src/main/java/com/dawood/jarvis/MainActivity.java
+            fi
+          done
+          find . -path ./.git -prune -o -type f -print
       - name: Build
         run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
