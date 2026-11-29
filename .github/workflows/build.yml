@@ -14,9 +14,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: jarvis-debug-keystore-v1
       - name: Arrange files
         run: |
-          mkdir -p app/src/main/java/com/dawood/jarvis app/src/main/res/xml app/src/main/res/values
+          mkdir -p app/src/main/java/com/dawood/jarvis app/src/main/res/xml app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
           for f in [0-9]*; do
             if grep -q "rootProject.name" "$f"; then mv "$f" settings.gradle
             elif grep -q "apply false" "$f"; then mv "$f" build.gradle
@@ -29,6 +33,34 @@ jobs:
             elif grep -q "class MainActivity" "$f"; then mv "$f" app/src/main/java/com/dawood/jarvis/MainActivity.java
             fi
           done
+          cat > app/src/main/res/drawable/ic_bg.xml <<'XML'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#0B1220" android:pathData="M0,0h108v108h-108z"/>
+          </vector>
+          XML
+          cat > app/src/main/res/drawable/ic_fg.xml <<'XML'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+            <path android:strokeColor="#4FB3FF" android:strokeWidth="3"
+                android:pathData="M28,54a26,26 0 1,0 52,0a26,26 0 1,0 -52,0"/>
+            <path android:strokeColor="#2E8FE0" android:strokeWidth="4"
+                android:pathData="M68,54L78,54M61,66.12L66,74.78M47,66.12L42,74.78M40,54L30,54M47,41.88L42,33.22M61,41.88L66,33.22"/>
+            <path android:fillColor="#0F3A66" android:strokeColor="#7CCBFF" android:strokeWidth="2"
+                android:pathData="M42,54a12,12 0 1,0 24,0a12,12 0 1,0 -24,0"/>
+            <path android:fillColor="#BDE8FF"
+                android:pathData="M48,54a6,6 0 1,0 12,0a6,6 0 1,0 -12,0"/>
+          </vector>
+          XML
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'XML'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@drawable/ic_bg"/>
+            <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          XML
+          sed -i '0,/android:label="Jarvis"/s//android:icon="@mipmap\/ic_launcher" android:label="Jarvis"/' app/src/main/AndroidManifest.xml
           find . -path ./.git -prune -o -type f -print
       - name: Build
         run: gradle assembleDebug --no-daemon
